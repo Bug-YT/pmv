@@ -1,234 +1,650 @@
 #!/bin/sh
-# pmv - POSIX Markdown Viewer
-# Rendert eine Markdown-Teilmenge als ANSI-Escapes auf stdout.
-# Portabilitaet: reines POSIX sh + POSIX awk. Keine Bash-Features, keine externen Utils.
-# Nutzung: pmv [-h] [DATEI ...]   (ohne DATEI: stdin; mehrere DATEIen nacheinander)
-# Farben: an bei TTY oder PMV_COLOR=1, aus bei NO_COLOR=1.
-
+# pmv 2.0 - POSIX Markdown Viewer
+# Zweistufiger Markdown-Renderer: POSIX sh + POSIX awk, keine externen Utils.
+# Usage: pmv [OPTIONEN] [DATEI ...]   (ohne DATEI: stdin)
 set -u
 
+version="2.0.0"
+theme=${PMV_THEME:-auto}
+highlight=${PMV_HIGHLIGHT:-1}
+width=${PMV_WIDTH:-}
+color=0
+color_set=0
+
 usage() {
-  printf '%s\n' \
-    'Usage: pmv [-h] [DATEI ...]' \
-    'Ohne DATEI wird stdin gelesen.' \
-    'PMV_COLOR=1 erzwingt Farben, NO_COLOR=1 schaltet sie ab.'
+  cat <<'EOF'
+pmv - POSIX Markdown Viewer
+
+Usage: pmv [OPTIONEN] [DATEI ...]
+
+Ohne DATEI wird stdin gelesen. Mehrere DATEIen werden nacheinander gerendert.
+
+Optionen:
+  -h, --help          Diese Hilfe anzeigen
+  -v, --version       Version anzeigen
+      --color         Farben erzwingen
+      --no-color      Farben abschalten
+      --plain         Alle Styles abschalten (auch OSC-8-Links)
+      --theme NAME    auto (Standard), dark, light oder plain
+      --width N       Zeilenbreite fuer Absaetze (Standard: Terminalbreite)
+      --highlight     Syntax-Highlighting in Code-Bloecken an
+      --no-highlight  ... aus
+  --                  Ende der Optionen
+
+Umgebungsvariablen:
+  PMV_COLOR=1         Farben erzwingen
+  NO_COLOR=1          Farben abschalten
+  PMV_THEME=NAME      Theme waehlen
+  PMV_WIDTH=N         Zeilenbreite
+  PMV_HIGHLIGHT=0     Highlighting abschalten
+
+Unterstuetzt: Ueberschriften (ATX + Setext), Absaetze mit Umbruch, Fett/
+Kursiv/Durchgestrichen/Inline-Code (auch verschachtelt), Links, Referenz-
+links, Bilder, Autolinks, HTML-Entities, Escapes, Listen mit Task-Boxes,
+Blockquotes, Code-Bloecke mit Highlighter, Tabellen mit Ausrichtung,
+horizontale Linien und Inline-HTML wird ignoriert.
+EOF
 }
 
 while [ $# -gt 0 ]; do
   case $1 in
     -h|--help) usage; exit 0 ;;
+    -v|--version) printf 'pmv %s\n' "$version"; exit 0 ;;
+    --color) color=1; color_set=1 ;;
+    --no-color) color=0; color_set=1 ;;
+    --plain|--no-style) theme=plain; color=0; color_set=1 ;;
+    --theme) shift; [ $# -gt 0 ] || { printf 'pmv: --theme braucht einen Wert\n' >&2; exit 2; }; theme=$1 ;;
+    --theme=*) theme=${1#--theme=} ;;
+    --width) shift; [ $# -gt 0 ] || { printf 'pmv: --width braucht einen Wert\n' >&2; exit 2; }; width=$1 ;;
+    --width=*) width=${1#--width=} ;;
+    --highlight) highlight=1 ;;
+    --no-highlight) highlight=0 ;;
     --) shift; break ;;
-    -*) printf 'pmv: unbekannte Option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+    -*) printf 'pmv: unbekannte Option: %s\n' "$1" >&2; exit 2 ;;
     *) break ;;
   esac
+  shift
 done
 
-color=0
-if [ -z "${NO_COLOR:-}" ]; then
-  if [ -t 1 ] || [ "${PMV_COLOR:-}" = 1 ]; then color=1; fi
+if [ "$color_set" -eq 0 ]; then
+  if [ -z "${NO_COLOR:-}" ]; then
+    if [ -t 1 ] || [ "${PMV_COLOR:-}" = 1 ]; then color=1; fi
+  fi
 fi
 
-# Das awk-Programm muss unveraendert an awk uebergeben werden.
+if [ -z "$width" ]; then
+  width=$(stty size 2>/dev/null | awk '{print $2}')
+  [ -n "$width" ] || width=${COLUMNS:-80}
+fi
+case $width in ''|*[!0-9]*) width=80 ;; esac
+if [ "$width" -lt 20 ] 2>/dev/null; then width=20; fi
+case $highlight in 0|1) ;; *) highlight=1 ;; esac
+
 # shellcheck disable=SC2016
 prog='
 BEGIN {
-  e = sprintf("%c", 27)
-  if (color) {
-    b = e "[1m"; it = e "[3m"; d = e "[2m"; r = e "[0m"
-    g = e "[32m"; y = e "[33m"; c = e "[36m"
-    h1 = e "[1;35m"; h2 = e "[1;36m"; h3 = e "[1;34m"; h4 = e "[1m"
-    osc = e "]8;;"; ost = e "\\"
-  } else {
-    b = it = d = r = g = y = c = h1 = h2 = h3 = h4 = osc = ost = ""
-  }
-  fence = 0; t_n = 0
+  ESC = sprintf("%c", 27)
+  TAB = sprintf("%c", 9)
+  NL = sprintf("%c", 2)
+  PP = sprintf("%c", 6)
+  nlines = 0; depth = 0
+  set_theme()
 }
 
-# marker symmetrisch suchen und mit open/close umgeben
-function wrap(s, m, op, cl,   out, p, q, lm) {
-  lm = length(m); out = ""
-  while ((p = index(s, m)) > 0) {
-    q = index(substr(s, p + lm), m)
-    if (q == 0) break
-    q = q + p + lm - 1
-    out = out substr(s, 1, p - 1) op substr(s, p + lm, q - p - lm) cl
-    s = substr(s, q + lm)
+function set_theme(   t, off) {
+  t = theme
+  if (t == "" || t == "auto") t = "dark"
+  off = (color == 0 || t == "plain" || t == "none")
+  plain = off
+  if (off) {
+    S_b = S_it = S_u = S_strike = S_dim = S_code = S_link = ""
+    S_h1 = S_h2 = S_h3 = S_h4 = S_bullet = S_marker = S_quote = ""
+    S_kw = S_comment = S_ok = S_bad = S_r = ""
+    OSC = ""; ST = ""
+    return
   }
-  return out s
+  OSC = ESC "]8;;"
+  ST = ESC "\\"
+  S_r = ESC "[0m"
+  S_b = ESC "[1m"; S_it = ESC "[3m"; S_u = ESC "[4m"; S_strike = ESC "[9m"
+  S_dim = ESC "[2m"; S_quote = ESC "[2m"
+  S_code = (t == "light" ? ESC "[34m" : ESC "[33m")
+  S_link = (t == "light" ? ESC "[4;34m" : ESC "[4;36m")
+  S_h1 = (t == "light" ? ESC "[1;34m" : ESC "[1;35m")
+  S_h2 = (t == "light" ? ESC "[1;36m" : ESC "[1;36m")
+  S_h3 = (t == "light" ? ESC "[1;35m" : ESC "[1;34m")
+  S_h4 = ESC "[1m"
+  S_bullet = ESC "[32m"; S_marker = ESC "[36m"
+  S_kw = ESC "[1;31m"; S_comment = ESC "[2;32m"
+  S_ok = ESC "[1;32m"; S_bad = ESC "[1;31m"
 }
 
-# Platzhalter ersetzen, ohne & oder \ im Ersatztext zu interpretieren
-function put_token(s, tok, rep,   out, p) {
-  out = ""
-  while ((p = index(s, tok)) > 0) {
-    out = out substr(s, 1, p - 1) rep
-    s = substr(s, p + length(tok))
-  }
-  return out s
-}
-
-# ANSI-Sequenzen entfernen (fuer Spaltenbreiten)
-function strip(s) {
-  gsub(/\033\]8;;[^\033]*\033\\/, "", s)
-  gsub(/\033\[[0-9;]*[A-Za-z]/, "", s)
+function strip_ansi(s) {
+  gsub(ESC "\\[[0-9;]*[A-Za-z]", "", s)
+  gsub(ESC "\\]8;;[^" ESC "]*" ESC "\\\\", "", s)
+  gsub(NL, "", s)
   return s
 }
 
-# Inline-Formatierung: HTML ignorieren, Escapes, Links, fett, kursiv, code
-function inline(s,   ltext, lurl, n, j, tok, text, url, rep, out) {
-  gsub(/<[^>]*>/, "", s)
-  gsub(/\\\\/, "\005", s)
-  gsub(/\\\*/, "\001", s)
-  gsub(/\\\]/, "\007", s)
-  gsub(/\\\(/, "\010", s)
-  gsub(/\\\)/, "\011", s)
-  gsub(/\\_/, "\002", s)
-  gsub(/\\`/, "\003", s)
-  gsub(/\\\[/, "\004", s)
+function emit(s) { gsub(sprintf("%c", 5), " ", s); print s }
+function is_blank(s) { return s ~ /^[ \t]*$/ }
 
-  n = 0
-  while (match(s, /\[[^]]*\]\([^)]*\)/)) {
-    tok = substr(s, RSTART, RLENGTH)
-    text = tok; url = tok
-    sub(/^\[/, "", text); sub(/\]\(.*$/, "", text)
-    sub(/^.*\]\(/, "", url); sub(/\)$/, "", url)
-    n++; ltext[n] = text; lurl[n] = url
-    s = substr(s, 1, RSTART - 1) "\006" n "\006" substr(s, RSTART + RLENGTH)
-    if (n > 50) break
+function emit_link(isimg, text, url,   lbl) {
+  lbl = (isimg ? "[" text "]" : text)
+  if (plain || OSC == "") return lbl " (" url ")"
+  gsub(/ /, sprintf("%c", 5), lbl)
+  return OSC url ST S_link lbl S_r OSC ST
+}
+
+function entity(e,   n) {
+  if (e == "amp") return "&"
+  if (e == "lt") return "<"
+  if (e == "gt") return ">"
+  if (e == "quot") return sprintf("%c", 34)
+  if (e == "apos") return sprintf("%c", 39)
+  if (e == "nbsp") return " "
+  if (e ~ /^#[0-9]+$/) {
+    n = substr(e, 2) + 0
+    if (n > 0 && n < 128) return sprintf("%c", n)
   }
+  return ""
+}
 
-  s = wrap(s, "**", b, r)
-  s = wrap(s, "*", b, r)
-  s = wrap(s, "_", it, r)
-  s = wrap(s, "`", y, r)
-
-  for (j = 1; j <= n; j++) {
-    if (color) rep = osc lurl[j] ost inline(ltext[j]) osc ost
-    else rep = inline(ltext[j]) " (" lurl[j] ")"
-    s = put_token(s, "\006" j "\006", rep)
+function find_bracket(s, start,   i, c) {
+  for (i = start; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (c == "\\") { i++; continue }
+    if (c == "]") return i
   }
+  return 0
+}
 
-  gsub("\001", "*", s); gsub("\002", "_", s); gsub("\003", "`", s)
-  gsub("\004", "[", s); gsub("\005", "\\", s)
-  gsub("\007", "]", s); gsub("\010", "(", s); gsub("\011", ")", s)
+function find_paren(s, start,   i, c, d) {
+  d = 0
+  for (i = start; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (c == "\\") { i++; continue }
+    if (c == "(") d++
+    else if (c == ")") { if (d == 0) return i; d-- }
+  }
+  return 0
+}
+
+function find_close(s, start, delim,   p) {
+  p = index(substr(s, start), delim)
+  return (p ? start + p - 1 : 0)
+}
+
+function link_url(inside,   i) {
+  for (i = 1; i <= length(inside); i++) {
+    if (substr(inside, i, 1) ~ /[ \t]/) return substr(inside, 1, i - 1)
+  }
+  return inside
+}
+
+function lookup_ref(id,   k) {
+  k = tolower(id)
+  gsub(/^[ \t]+|[ \t]+$/, "", k)
+  return (k in refs ? refs[k] : "")
+}
+
+# Inline-Scanner: zeichenweise statt Regex-Ketten, daher verschachtelbar
+function inline(s,   o, i, n, c, nx, run, delim, p, z, text, url, ref, isimg, prev, nextc, m, ent) {
+  if (depth >= 12) return s
+  depth++
+  n = length(s); o = ""; i = 1
+  while (i <= n) {
+    c = substr(s, i, 1)
+
+    if (c == "\\" && i < n) {
+      nx = substr(s, i + 1, 1)
+      if (nx == "n") o = o "\n"
+      else if (nx == "t") o = o TAB
+      else o = o nx
+      i += 2
+      continue
+    }
+
+    if (c == "`") {
+      run = 1
+      while (substr(s, i + run, 1) == "`") run++
+      delim = substr(s, i, run)
+      z = find_close(s, i + run, delim)
+      if (z > 0) {
+        text = substr(s, i + run, z - i - run)
+        if (text ~ /^ / && text ~ / $/ && text !~ /^ +$/) text = substr(text, 2, length(text) - 2)
+        o = o S_code text S_r
+        i = z + run
+        continue
+      }
+    }
+
+    isimg = 0
+    if (c == "!" && substr(s, i + 1, 1) == "[") { isimg = 1; p = i + 1 }
+    else if (c == "[") p = i
+    else p = 0
+    if (p > 0) {
+      z = find_bracket(s, p + 1)
+      if (z > 0) {
+        text = substr(s, p + 1, z - p - 1)
+        nx = substr(s, z + 1, 1)
+        if (nx == "(") {
+          p = find_paren(s, z + 2)
+          if (p > 0) {
+            url = link_url(substr(s, z + 2, p - z - 2))
+            o = o emit_link(isimg, inline(text), url)
+            i = p + 1
+            continue
+          }
+        } else if (nx == "[") {
+          p = find_bracket(s, z + 2)
+          if (p > 0) {
+            ref = substr(s, z + 2, p - z - 2)
+            if (ref == "") ref = text
+            url = lookup_ref(ref)
+            if (url != "") {
+              o = o emit_link(isimg, inline(text), url)
+              i = p + 1
+              continue
+            }
+          }
+        } else {
+          url = lookup_ref(text)
+          if (url != "") {
+            o = o emit_link(isimg, inline(text), url)
+            i = z + 1
+            continue
+          }
+        }
+      }
+    }
+
+    if (c == "<") {
+      p = index(substr(s, i + 1), ">")
+      if (p > 0) {
+        text = substr(s, i + 1, p - 1)
+        if (text ~ /^(https?|ftps?|mailto):/ || text ~ /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]+$/) {
+          url = (text ~ /@/ && text !~ /:/ ? "mailto:" text : text)
+          o = o emit_link(0, text, url)
+          i = i + p + 1
+          continue
+        }
+        if (text ~ /^\/?[A-Za-z]/ || text ~ /^!--/ || text ~ /^\//) {
+          i = i + p + 1
+          continue
+        }
+      }
+    }
+
+    if (c == "&") {
+      p = index(substr(s, i), ";")
+      if (p > 0 && p <= 12) {
+        ent = substr(s, i + 1, p - 2)
+        nx = entity(ent)
+        if (nx != "") { o = o nx; i = i + p; continue }
+      }
+    }
+
+    if (substr(s, i, 2) == "**" || substr(s, i, 2) == "__") {
+      m = substr(s, i, 2)
+      z = find_close(s, i + 2, m)
+      if (z > i + 2) {
+        text = substr(s, i + 2, z - i - 2)
+        if (text !~ /^ +$/) { o = o S_b inline(text) S_r; i = z + 2; continue }
+      }
+    }
+    if (substr(s, i, 2) == "~~") {
+      z = find_close(s, i + 2, "~~")
+      if (z > i + 2) { o = o S_strike inline(substr(s, i + 2, z - i - 2)) S_r; i = z + 2; continue }
+    }
+    if (c == "*" || c == "_") {
+      prev = (i > 1 ? substr(s, i - 1, 1) : " ")
+      nextc = (i < n ? substr(s, i + 1, 1) : " ")
+      if (c == "_" && prev ~ /[A-Za-z0-9]/ && nextc ~ /[A-Za-z0-9]/) { o = o c; i++; continue }
+      z = find_close(s, i + 1, c)
+      if (z > i + 1) {
+        text = substr(s, i + 1, z - i - 1)
+        if (text !~ /^ +$/) { o = o S_it inline(text) S_r; i = z + 1; continue }
+      }
+    }
+
+    o = o c
+    i++
+  }
+  depth--
+  return o
+}
+
+function is_sep_row(s) {
+  return (s ~ /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*$/)
+}
+
+function is_block_start(s, k) {
+  if (is_blank(s)) return 1
+  if (s ~ /^ {0,3}#{1,6}[ \t]/) return 1
+  if (s ~ /^ {0,3}(```|~~~)/) return 1
+  if (s ~ /^ {0,3}>/) return 1
+  if (s ~ /^ *([-+*]|[0-9]+[.)])[ \t]/) return 1
+  if (s ~ /^ {0,3}(([*_-][ \t]*){3,}))$/) return 1
+  if (s ~ /^ {0,3}\[[^]]+\]:[ \t]/) return 1
+  if (s ~ /^ {4}/) return 1
+  if (k < nlines && is_sep_row(src[k + 1]) && index(s, "|") > 0) return 1
+  if (k < nlines && src[k + 1] ~ /^ {0,3}(=+|-+)[ \t]*$/ && s !~ /^ *([-+*]|[0-9]+[.)])[ \t]/) return 1
+  return 0
+}
+
+function emit_wrapped(text, w, prefix,   ns, segs, s, nw, parts, i, line, word, pl, pw) {
+  pw = w - length(strip_ansi(prefix))
+  if (pw < 10) pw = 10
+  ns = split(text, segs, NL)
+  for (s = 1; s <= ns; s++) {
+    nw = split(segs[s], parts, /[ \t]+/)
+    line = ""
+    for (i = 1; i <= nw; i++) {
+      word = parts[i]
+      if (word == "") continue
+      pl = length(strip_ansi(word))
+      if (line == "") line = word
+      else if (length(strip_ansi(line)) + 1 + pl <= pw) line = line " " word
+      else { emit(prefix line); line = word }
+    }
+    if (line != "") emit(prefix line)
+  }
+}
+
+function render_heading(t, lvl,   m, sty) {
+  sub(/^ {0,3}/, "", t)
+  if (lvl == 0) {
+    m = t; sub(/[^#].*$/, "", m); lvl = length(m)
+    sub(/^#+[ \t]+/, "", t)
+  }
+  sub(/[ \t]+#+[ \t]*$/, "", t)
+  sty = (lvl == 1 ? S_h1 : (lvl == 2 ? S_h2 : (lvl == 3 ? S_h3 : S_h4)))
+  emit(sty inline(t) S_r)
+}
+
+function render_paragraph(k,   t, para, hard, prevhard) {
+  para = ""; prevhard = 0
+  while (k <= nlines && !is_blank(src[k]) && !is_block_start(src[k], k)) {
+    t = src[k]
+    hard = 0
+    if (t ~ /\\$/) { hard = 1; sub(/\\$/, "", t) }
+    else if (t ~ /  $/) { hard = 1; sub(/[ \t]+$/, "", t) }
+    sub(/^[ \t]+/, "", t)
+    sub(/[ \t]+$/, "", t)
+    para = (para == "" ? t : para (prevhard ? NL : " ") t)
+    prevhard = hard
+    k++
+  }
+  if (para != "") emit_wrapped(inline(para), width, "")
+  return k
+}
+
+function is_kw_lang(l) {
+  return (l ~ /^(sh|bash|shell|zsh|ksh|py|python|json|js|javascript|ts|typescript|c|cpp|go|rs|rust)$/)
+}
+
+function is_kw(w, l) {
+  if (l ~ /^(sh|bash|shell|zsh|ksh)$/)
+    return (index(" if then else elif fi for while until do done case esac function in return export local source ", " " w " ") > 0)
+  if (l ~ /^(py|python)$/)
+    return (index(" def class import from as return if elif else for while in with try except finally pass yield lambda None True False and or not ", " " w " ") > 0)
+  if (l == "json")
+    return (index(" true false null ", " " w " ") > 0)
+  return 0
+}
+
+function hl(s, l,   out, i, c, w) {
+  out = ""; i = 1
+  while (i <= length(s)) {
+    c = substr(s, i, 1)
+    if ((c == "#" && l ~ /^(sh|bash|shell|zsh|ksh|py|python)$/) && (i == 1 || substr(s, i - 1, 1) ~ /[ \t]/)) {
+      out = out S_comment substr(s, i) S_r
+      break
+    }
+    if (c ~ /[A-Za-z_]/) {
+      w = c; i++
+      while (i <= length(s) && substr(s, i, 1) ~ /[A-Za-z0-9_]/) { w = w substr(s, i, 1); i++ }
+      out = out (is_kw(w, l) ? S_kw w S_r : w)
+      continue
+    }
+    out = out c
+    i++
+  }
+  return out
+}
+
+function render_fence(k,   m, fc, fl, info, lang, l, c, z, nb, i) {
+  m = src[k]; sub(/^ {0,3}/, "", m)
+  fc = substr(m, 1, 1); fl = 1
+  while (substr(m, fl + 1, 1) == fc) fl++
+  info = substr(m, fl + 1)
+  gsub(/^[ \t]+|[ \t]+$/, "", info)
+  lang = info; sub(/[ \t].*$/, "", lang); lang = tolower(lang)
+  k++
+  nb = 0
+  while (k <= nlines) {
+    l = src[k]; c = l; sub(/^ {0,3}/, "", c)
+    if (substr(c, 1, 1) == fc) {
+      z = 0
+      while (substr(c, z + 1, 1) == fc) z++
+      if (z >= fl && substr(c, z + 1) ~ /^[ \t]*$/) { k++; break }
+    }
+    body[++nb] = l
+    k++
+  }
+  for (i = 1; i <= nb; i++) {
+    l = body[i]
+    if (highlight && !plain && lang != "" && is_kw_lang(lang)) l = hl(l, lang)
+    emit(l)
+  }
+  if (nb > 0) emit(S_dim "---" S_r)
+  return k
+}
+
+function render_indented(k,   l, nb, i) {
+  nb = 0
+  while (k <= nlines && (src[k] ~ /^ {4}/ || is_blank(src[k]))) {
+    if (is_blank(src[k]) && k < nlines && src[k + 1] !~ /^ {4}/) break
+    if (is_blank(src[k])) body[++nb] = ""
+    else { l = src[k]; sub(/^ {4}/, "", l); body[++nb] = l }
+    k++
+  }
+  while (nb > 0 && body[nb] == "") nb--
+  for (i = 1; i <= nb; i++) emit(body[i])
+  if (nb > 0) emit(S_dim "---" S_r)
+  return k
+}
+
+function render_quote(k,   t, t2, lvl, lvl2, q, p, i) {
+  while (k <= nlines && src[k] ~ /^ {0,3}>/) {
+    t = src[k]; sub(/^ {0,3}/, "", t)
+    lvl = 0
+    while (t ~ /^>/) { lvl++; sub(/^>[ \t]?/, "", t) }
+    if (is_blank(t)) { emit(""); k++; continue }
+    q = t; k++
+    while (k <= nlines && src[k] ~ /^ {0,3}>/) {
+      t2 = src[k]; sub(/^ {0,3}/, "", t2)
+      lvl2 = 0
+      while (t2 ~ /^>/) { lvl2++; sub(/^>[ \t]?/, "", t2) }
+      if (lvl2 != lvl || is_blank(t2)) break
+      q = q " " t2
+      k++
+    }
+    p = ""
+    for (i = 0; i < lvl; i++) p = p S_dim "| " S_r
+    emit_wrapped(inline(q), width, p)
+  }
+  return k
+}
+
+function indent_str(n,   s, i) {
+  s = ""
+  for (i = 0; i < n; i++) s = s "  "
   return s
 }
 
-function is_sep(s) {
-  if (index(s, "-") == 0 || index(s, "|") == 0) return 0
-  if (s ~ /[A-Za-z0-9_]/) return 0
-  return 1
+function render_list(k,   l, t, ind, d, pad, marker, task, bullet, sty, t2) {
+  while (k <= nlines && src[k] ~ /^ *([-+*]|[0-9]+[.)])[ \t]/) {
+    l = src[k]
+    ind = l; sub(/[^ ].*$/, "", ind); d = int(length(ind) / 2)
+    pad = indent_str(d)
+    t = l; sub(/^ */, "", t)
+    if (t ~ /^[0-9]+[.)]/) {
+      marker = t; sub(/[^0-9].*$/, "", marker)
+      marker = marker "."
+      sub(/^[0-9]+[.)][ \t]+/, "", t)
+      bullet = marker; sty = S_marker
+    } else {
+      sub(/^[-+*][ \t]+/, "", t)
+      bullet = "*"; sty = S_bullet
+    }
+    task = ""
+    if (t ~ /^\[[ xX]\][ \t]/) {
+      task = substr(t, 2, 1)
+      sub(/^\[[ xX]\][ \t]+/, "", t)
+      bullet = (task == " " ? "[ ]" : "[x]")
+      sty = (task == " " ? S_dim : S_ok)
+    }
+    emit(pad sty bullet S_r " " inline(t))
+    k++
+    while (k <= nlines && src[k] ~ /^ {2,}/ && src[k] !~ /^ *([-+*]|[0-9]+[.)])[ \t]/) {
+      t2 = src[k]
+      if (is_blank(t2)) break
+      sub(/^[ \t]+/, "", t2)
+      emit(pad "  " inline(t2))
+      k++
+    }
+  }
+  return k
 }
 
-function split_row(s, arr,   n, j) {
-  sub(/^[[:space:]]*\|/, "", s)
-  sub(/\|[[:space:]]*$/, "", s)
-  n = split(s, arr, /[|]/)
-  for (j = 1; j <= n; j++) gsub(/^[[:space:]]+|[[:space:]]+$/, "", arr[j])
+function split_row(s, arr,   t, n, i) {
+  t = s
+  gsub(/\\\|/, PP, t)
+  sub(/^[[:space:]]*\|/, "", t)
+  sub(/\|[[:space:]]*$/, "", t)
+  n = split(t, arr, /[|]/)
+  for (i = 1; i <= n; i++) {
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", arr[i])
+    gsub(PP, "|", arr[i])
+  }
   return n
 }
 
-function flush_table(   i, j, z, nrows, ncols, n, rowcells, plain, padn, sp, out, sep) {
-  if (t_n == 0) return
-  split("", cells); split("", widths)
-  ncols = 0; nrows = 0
-  for (i = 1; i <= t_n; i++) {
-    if (is_sep(t_line[i])) continue
-    nrows++
-    n = split_row(t_line[i], rowcells)
-    if (n > ncols) ncols = n
-    for (j = 1; j <= n; j++) cells[nrows, j] = rowcells[j]
-  }
-  if (nrows == 0) { t_n = 0; return }
-
+function render_table(k,   rows, nrows, sep, aligns, ncols, widths, cells, rowcells, i, j, n, t, pl, padn, sp, out, sepout, half) {
+  split("", rows); split("", aligns); split("", widths); split("", cells)
+  nrows = 0
+  rows[++nrows] = src[k]; k++
+  sep = src[k]; k++
+  ncols = split_row(sep, rowcells)
   for (j = 1; j <= ncols; j++) {
-    widths[j] = 0
-    for (i = 1; i <= nrows; i++) {
-      plain = strip(inline(cells[i, j]))
-      if (length(plain) > widths[j]) widths[j] = length(plain)
+    t = rowcells[j]
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", t)
+    if (t == "") continue
+    if (t ~ /^:/ && t ~ /:$/) aligns[j] = "c"
+    else if (t ~ /:$/) aligns[j] = "r"
+    else aligns[j] = "l"
+  }
+  while (k <= nlines && index(src[k], "|") > 0 && !is_blank(src[k])) { rows[++nrows] = src[k]; k++ }
+
+  for (i = 1; i <= nrows; i++) {
+    n = split_row(rows[i], rowcells)
+    for (j = 1; j <= n; j++) {
+      cells[i, j] = rowcells[j]
+      t = strip_ansi(inline(rowcells[j]))
+      if (length(t) > widths[j]) widths[j] = length(t)
     }
   }
 
   for (i = 1; i <= nrows; i++) {
     out = ""
     for (j = 1; j <= ncols; j++) {
-      plain = strip(inline(cells[i, j]))
-      padn = widths[j] - length(plain); if (padn < 0) padn = 0
-      sp = ""; for (z = 0; z < padn; z++) sp = sp " "
-      if (i == 1) out = out b inline(cells[i, j]) sp r "  "
-      else out = out inline(cells[i, j]) sp "  "
+      t = inline(cells[i, j])
+      pl = length(strip_ansi(t))
+      padn = widths[j] - pl; if (padn < 0) padn = 0
+      sp = ""
+      if (aligns[j] == "r") {
+        for (n = 0; n < padn; n++) sp = sp " "
+        out = out sp t
+      } else if (aligns[j] == "c") {
+        half = int(padn / 2)
+        for (n = 0; n < half; n++) sp = sp " "
+        out = out sp t
+        for (n = half; n < padn; n++) out = out " "
+      } else {
+        for (n = 0; n < padn; n++) sp = sp " "
+        out = out t sp
+      }
+      if (i == 1) out = S_b out S_r
+      out = out "  "
     }
-    print out
+    sub(/[ \t]+$/, "", out)
+    emit(out)
     if (i == 1) {
-      sep = ""
-      for (j = 1; j <= ncols; j++) for (z = 0; z < widths[j] + 2; z++) sep = sep "-"
-      print d sep r
+      sepout = ""
+      for (j = 1; j <= ncols; j++) {
+        for (n = 0; n < widths[j] + 2; n++) sepout = sepout "-"
+      }
+      emit(S_dim sepout S_r)
     }
   }
-  t_n = 0
+  return k
 }
 
-# Neue Datei: Block-State zuruecksetzen
-FNR == 1 && NR > 1 { if (t_n) flush_table(); fence = 0 }
+function collect_refs(   i, l, p, q, key, rest, parts, n) {
+  split("", refs)
+  for (i = 1; i <= nlines; i++) {
+    l = src[i]
+    if (l !~ /^ {0,3}\[[^]]+\]:[ \t]/) continue
+    p = index(l, "[")
+    q = index(l, "]")
+    if (q <= p) continue
+    key = substr(l, p + 1, q - p - 1)
+    rest = substr(l, q + 2)
+    sub(/^[ \t]+/, "", rest)
+    n = split(rest, parts, /[ \t]/)
+    if (n > 0 && parts[1] != "") refs[tolower(key)] = parts[1]
+  }
+}
+
+function render_all(   k, l) {
+  k = 1
+  while (k <= nlines) {
+    l = src[k]
+    if (is_blank(l)) { pending_blank = 1; k++; continue }
+    if (l ~ /^ {0,3}\[[^]]+\]:[ \t]/) { k++; continue }
+    if (pending_blank) { emit(""); pending_blank = 0 }
+    if (l ~ /^ {0,3}(```|~~~)/) { k = render_fence(k); continue }
+    if (l ~ /^ {4}/) { k = render_indented(k); continue }
+    if (l ~ /^ {0,3}#{1,6}[ \t]/) { render_heading(l, 0); k++; continue }
+    if (l ~ /^ {0,3}(([*_-][ \t]*){3,}))$/) { emit(S_dim "---" S_r); k++; continue }
+    if (l ~ /^ {0,3}>/) { k = render_quote(k); continue }
+    if (l ~ /^ *([-+*]|[0-9]+[.)])[ \t]/) { k = render_list(k); continue }
+    if (k < nlines && is_sep_row(src[k + 1]) && index(l, "|") > 0) { k = render_table(k); continue }
+    if (k < nlines && src[k + 1] ~ /^ {0,3}(=+|-+)[ \t]*$/ && l !~ /^ *([-+*]|[0-9]+[.)])[ \t]/) {
+      render_heading(l, (src[k + 1] ~ /=/ ? 1 : 2))
+      k += 2
+      continue
+    }
+    if (l ~ /^ {0,3}<\/?[A-Za-z][A-Za-z0-9-]*([ \t][^>]*)?\/?>$/) { k++; continue }
+    k = render_paragraph(k)
+  }
+}
 
 {
-  line = $0
-  sub(/\r$/, "", line)
-
-  if (fence) {
-    if (line ~ /^```/) {
-      fence = 0
-      print d "---" r
-    } else print line
-    next
-  }
-  if (line ~ /^```/) { fence = 1; next }
-
-  if (line ~ /^[[:space:]]*\|/) { t_n++; t_line[t_n] = line; next }
-  if (t_n) flush_table()
-
-  if (line ~ /^#+[[:space:]]/) {
-    h = line; sub(/[^#].*$/, "", h)
-    t = line; sub(/^#+[[:space:]]+/, "", t)
-    if (length(h) == 1) col = h1
-    else if (length(h) == 2) col = h2
-    else if (length(h) == 3) col = h3
-    else col = h4
-    print col inline(t) r
-    next
-  }
-
-  if (line ~ /^[[:space:]]*-{3,}[[:space:]]*$/) { print d "---" r; next }
-
-  if (line ~ /^[[:space:]]*[-*][[:space:]]/ || line ~ /^[[:space:]]*[0-9]+\.[[:space:]]/) {
-    ind = line; sub(/[^ ].*$/, "", ind)
-    pad = ""; for (z = 0; z < int(length(ind) / 2); z++) pad = pad "  "
-    item = line
-    if (item ~ /^[[:space:]]*[0-9]+\./) {
-      marker = item; sub(/[^0-9].*$/, "", marker); marker = marker ". "
-      sub(/^[[:space:]]*[0-9]+\.[[:space:]]+/, "", item)
-      print pad c marker r inline(item)
-    } else {
-      sub(/^[[:space:]]*[-*][[:space:]]+/, "", item)
-      print pad g "* " r inline(item)
-    }
-    next
-  }
-
-  if (line ~ /^[[:space:]]*>/) {
-    t = line; sub(/^[[:space:]]*>[[:space:]]?/, "", t)
-    print d "| " r inline(t)
-    next
-  }
-
-  print inline(line)
+  nlines++
+  src[nlines] = $0
+  src_file[nlines] = FILENAME
 }
 
-END { if (t_n) flush_table() }
+END {
+  if (nlines > 0) { collect_refs(); render_all() }
+}
 '
 
 if [ $# -gt 0 ]; then
-  awk -v color="$color" "$prog" "$@"
+  awk -v color="$color" -v theme="$theme" -v width="$width" -v highlight="$highlight" "$prog" "$@"
 else
-  awk -v color="$color" "$prog"
+  awk -v color="$color" -v theme="$theme" -v width="$width" -v highlight="$highlight" "$prog"
 fi
